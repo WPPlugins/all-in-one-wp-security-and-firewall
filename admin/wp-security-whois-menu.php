@@ -5,7 +5,9 @@ class AIOWPSecurity_WhoIs_Menu extends AIOWPSecurity_Admin_Menu
     var $menu_page_slug = AIOWPSEC_WHOIS_MENU_SLUG;
     
     /* Specify all the tabs of this menu in the following array */
-    var $menu_tabs;
+    var $menu_tabs = array(
+        'tab1' => 'WhoIS Lookup', 
+        );
 
     var $menu_tabs_handler = array(
         'tab1' => 'render_tab1', 
@@ -16,17 +18,10 @@ class AIOWPSecurity_WhoIs_Menu extends AIOWPSecurity_Admin_Menu
         $this->render_menu_page();
     }
     
-    function set_menu_tabs() 
-    {
-        $this->menu_tabs = array(
-        'tab1' => __('WhoIS Lookup', 'all-in-one-wp-security-and-firewall'),
-        );
-    }
-
     function get_current_tab() 
     {
         $tab_keys = array_keys($this->menu_tabs);
-        $tab = isset( $_GET['tab'] ) ? sanitize_text_field($_GET['tab']) : $tab_keys[0];
+        $tab = isset( $_GET['tab'] ) ? $_GET['tab'] : $tab_keys[0];
         return $tab;
     }
 
@@ -51,14 +46,12 @@ class AIOWPSecurity_WhoIs_Menu extends AIOWPSecurity_Admin_Menu
      */
     function render_menu_page() 
     {
-        echo '<div class="wrap">';
-        echo '<h2>'.__('WHOIS Lookup','all-in-one-wp-security-and-firewall').'</h2>';//Interface title
-        $this->set_menu_tabs();
         $tab = $this->get_current_tab();
-        $this->render_menu_tabs();
-        ?>        
+        ?>
+        <div class="wrap">
         <div id="poststuff"><div id="post-body">
         <?php 
+        $this->render_menu_tabs();
         //$tab_keys = array_keys($this->menu_tabs);
         call_user_func(array(&$this, $this->menu_tabs_handler[$tab]));
         ?>
@@ -72,28 +65,29 @@ class AIOWPSecurity_WhoIs_Menu extends AIOWPSecurity_Admin_Menu
         global $aio_wp_security;
 
         ?>
-        <h2><?php _e('WHOIS Lookup Information', 'all-in-one-wp-security-and-firewall')?></h2>
+        <h2><?php _e('WHOIS Lookup Information', 'aiowpsecurity')?></h2>
         <div class="aio_blue_box">
             <?php
-            echo '<p>'.__('This feature allows you to look up more detailed information about an IP address or domain name by querying the WHOIS API.', 'all-in-one-wp-security-and-firewall').'
+            echo '<p>'.__('This feature allows you to look up more detailed information about an IP address or domain name by querying the WHOIS API.', 'aiowpsecurity').'
             </p>';
             ?>
         </div>
 
         <div class="postbox">
-        <h3 class="hndle"><label for="title"><?php _e('Perform a WHOIS Lookup for an IP or Domain Name', 'all-in-one-wp-security-and-firewall'); ?></label></h3>
+        <h3><label for="title"><?php _e('Perform a WHOIS Lookup for an IP or Domain Name', 'aiowpsecurity'); ?></label></h3>
         <div class="inside">
+            <p>Please click the button below to view the latest system logs:</p>
             <form action="" method="POST">
                 <?php wp_nonce_field('aiowpsec-whois-lookup-nonce'); ?>
                 <table class="form-table">
                 <tr valign="top">
-                    <th scope="row"><?php _e('Enter IP Address or Domain Name', 'all-in-one-wp-security-and-firewall')?>:</th>
-                    <td><input type="text" size="20" name="aiowps_whois_lookup_field" value="<?php //echo $aio_wp_security->configs->get_value('aiowps_whois_lookup_field'); ?>" />
-                    <span class="description"><?php _e('Enter an IP address or domain name. Example: 111.11.12.13 OR some-domain-name.com', 'all-in-one-wp-security-and-firewall'); ?></span>
+                    <th scope="row"><?php _e('Enter IP Address or Domain Name', 'aiowpsecurity')?>:</th>
+                    <td><input size="20" name="aiowps_whois_lookup_field" value="<?php //echo $aio_wp_security->configs->get_value('aiowps_whois_lookup_field'); ?>" />
+                    <span class="description"><?php _e('Enter an IP address or domain name. Example: 111.11.12.13 OR some-domain-name.com', 'aiowpsecurity'); ?></span>
                     </td> 
                 </tr>
                 </table>
-                <input type="submit" name="aiowps_whois_lookup" value="<?php _e('Perform IP or Domain Lookup', 'all-in-one-wp-security-and-firewall')?>" class="button-primary ip-domain-lookup" />
+                <input type="submit" name="aiowps_whois_lookup" value="<?php _e('Perform IP or Domain Lookup', 'aiowpsecurity')?>" class="button-primary ip-domain-lookup" />
             </form>
         </div></div>
     <?php
@@ -109,12 +103,11 @@ class AIOWPSecurity_WhoIs_Menu extends AIOWPSecurity_Admin_Menu
             require_once(AIO_WP_SECURITY_LIB_PATH.'/whois/whois.main.php');
             require_once(AIO_WP_SECURITY_LIB_PATH.'/whois/whois.utils.php');
             $input_val = trim($_POST['aiowps_whois_lookup_field']);
-            $input_val = preg_replace('#^https?://#', '', $input_val);
             if (filter_var($input_val, FILTER_VALIDATE_IP) || filter_var(gethostbyname($input_val), FILTER_VALIDATE_IP))
             {
-                //$info_msg_string = '<p class="aio_info_with_icon">'.sprintf( __('WHOIS lookup successfully completed. Please see the results below:', 'all-in-one-wp-security-and-firewall')).'</p>';
+                //$info_msg_string = '<p class="aio_info_with_icon">'.sprintf( __('WHOIS lookup successfully completed. Please see the results below:', 'aiowpsecurity')).'</p>';
                 //echo ($info_msg_string);
-                $this->show_msg_updated(__('WHOIS lookup successfully completed. Please see the results below:', 'all-in-one-wp-security-and-firewall'));
+                $this->show_msg_updated(__('WHOIS lookup successfully completed. Please see the results below:', 'aiowpsecurity'));
                 $whois = new Whois();
                 $result = $whois->Lookup($input_val);
                 if (!empty($result['rawdata']))
@@ -126,7 +119,7 @@ class AIOWPSecurity_WhoIs_Menu extends AIOWPSecurity_Admin_Menu
             }
             else
             {
-                $this->show_msg_error(__('You have entered an incorrectly formatted IP address or domain name. Please try again.','all-in-one-wp-security-and-firewall'));
+                $this->show_msg_error(__('You have entered an incorrectly formatted IP address or domain name. Please try again.','aiowpsecurity'));
             }
         }
     }
