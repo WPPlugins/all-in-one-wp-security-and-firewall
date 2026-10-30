@@ -1,529 +1,1052 @@
 <?php
-class AIOWPSecurity_User_Login
-{
-    /**
-     * This will store a URI query string key for passing messages to the login form
-     * @var string
-     */
-    var $key_login_msg;
+if (!defined('ABSPATH')) {
+	exit;//Exit if accessed directly
+}
 
-    function __construct() 
-    {
-        $this->initialize();
-        remove_filter('authenticate', 'wp_authenticate_username_password', 20, 3);
-        add_filter('authenticate', array(&$this, 'aiowp_auth_login'), 10, 3);
-        add_action('aiowps_force_logout_check', array(&$this, 'aiowps_force_logout_action_handler'));
-        //add_action('wp_login', array(&$this, 'wp_login_action_handler'), 10, 2);
-        add_action('clear_auth_cookie', array(&$this, 'wp_logout_action_handler'));
-        add_filter('login_message', array(&$this, 'aiowps_login_message')); //WP filter to add or modify messages on the login page
-    }
-    
-    protected function initialize()
-    {
-        $this->key_login_msg = 'aiowps_login_msg_id';
-    }
+class AIOWPSecurity_User_Login {
+	
+	public $key_login_msg;// This will store a URI query string key for passing messages to the login form
 
+	public function __construct() {
+		global $aio_wp_security;
+		$this->key_login_msg = 'aiowps_login_msg_id';
+		// As a first authentication step, check if user's IP is locked.
+		add_filter('authenticate', array($this, 'block_ip_if_locked'), 1, 1);
+		// Check whether user needs to be manually approved after default WordPress authenticate hooks (with priority 20).
+		add_filter('authenticate', array($this, 'check_manual_registration_approval'), 30, 1);
+		// Check login CAPTCHA
+		if ($aio_wp_security->configs->get_value('aiowps_enable_login_captcha')) {
+			add_filter('authenticate', array($this, 'check_captcha'), 20, 1);
+		}
+		// As a last authentication step, perform post authentication steps
+		add_filter('authenticate', array($this, 'post_authenticate'), 100, 3);
+		add_action('aios_force_logout_check', array($this, 'aios_force_logout_action_handler'));
+		add_action('wp_logout', array($this, 'wp_logout_action_handler'), 10, 1);
+		add_filter('login_message', array($this, 'aiowps_login_message')); //WP filter to add or modify messages on the login page
 
-    /*
-     * This function will take care of the authentication operations
-     * It will return a WP_User object if successful or WP_Error if not
-     */
-    function aiowp_auth_login($user, $username, $password)
-    {
-        global $wpdb, $aio_wp_security;
-        $login_attempts_permitted = $aio_wp_security->configs->get_value('aiowps_max_login_attempts');
-        
-        $user_locked = $this->check_locked_user();
-        if ($user_locked != NULL) {
-            if($aio_wp_security->configs->get_value('aiowps_allow_unlock_requests')=='1')
-            {
-                add_action('login_form', array(&$this, 'insert_unlock_request_form'));
-            }
-            $aio_wp_security->debug_logger->log_debug("Login attempt from blocked IP range - ".$user_locked['failed_login_ip'],2);
-            return new WP_Error('authentication_failed', __('<strong>ERROR</strong>: Login failed because your IP address has been blocked.
-                                Please contact the administrator.', 'aiowpsecurity'));
-            //$unlock_msg_form = $this->user_unlock_message();
-            //return new WP_Error('authentication_failed', __('<strong>ERROR</strong>: Login failed because your IP address has been blocked.
-              //                  Please contact the administrator.', 'aiowpsecurity').$unlock_msg_form);
-        }
-        
-        //Check if captcha enabled
-        if ($aio_wp_security->configs->get_value('aiowps_enable_login_captcha') == '1')
-        {
-            if (array_key_exists('aiowps-captcha-answer', $_POST)) //If the login form with captcha was submitted then do some processing
-            {
-                isset($_POST['aiowps-captcha-answer'])?($captcha_answer = strip_tags(trim($_POST['aiowps-captcha-answer']))):($captcha_answer = '');
-                $captcha_secret_string = $aio_wp_security->configs->get_value('aiowps_captcha_secret_key');
-                $submitted_encoded_string = base64_encode($_POST['aiowps-captcha-temp-string'].$captcha_secret_string.$captcha_answer);
-                if($submitted_encoded_string !== $_POST['aiowps-captcha-string-info'])
-                {
-                    //This means a wrong answer was entered
-                    $this->increment_failed_logins($username);
-                    if($aio_wp_security->configs->get_value('aiowps_enable_login_lockdown')=='1')
-                    {
-                        if($login_attempts_permitted <= $this->get_login_fail_count()  || $aio_wp_security->configs->get_value('aiowps_enable_invalid_username_lockdown')=='1')
-                        {
-                            $this->lock_the_user($username);
-                        }
-                        else
-                        {
-                            return new WP_Error('authentication_failed', __('<strong>ERROR</strong>: Your answer was incorrect - please try again.', 'aiowpsecurity'));
-                        }
-                    }
-                    return new WP_Error('authentication_failed', __('<strong>ERROR</strong>: Your answer was incorrect - please try again.', 'aiowpsecurity'));
-                }
-            }
-        }
-        
-        if ( is_a($user, 'WP_User') ) { return $user; } //Existing WP core code
-        
-        if ( empty($username) || empty($password) ) { //Existing WP core code
-            $error = new WP_Error();
-            if (empty($username)){
-                $error->add('empty_username', __('<strong>ERROR</strong>: The username field is empty.', 'aiowpsecurity'));
-            }
+		// Display disable lockdown message
+		if (is_admin() && AIOWPSecurity_Utility_Permissions::has_manage_cap() && $aio_wp_security->is_login_lockdown_by_const() && $this->is_admin_page_to_display_disable_login_lockdown_by_const_notice()) {
+			add_action('all_admin_notices', array($this, 'disable_login_lockdown_by_const_notice'));
+		}
 
-            if (empty($password)){
-                $error->add('empty_password', __('<strong>ERROR</strong>: The password field is empty.', 'aiowpsecurity'));
-            }
-            return $error;
-        }
-        
-        $userdata = get_user_by('login',$username);
-        if (!$userdata) 
-        {
-            //This means an unknown username is being used for login
-            $this->increment_failed_logins($username);
-            if($aio_wp_security->configs->get_value('aiowps_enable_login_lockdown')=='1')
-            {
-                if($login_attempts_permitted <= $this->get_login_fail_count()  || $aio_wp_security->configs->get_value('aiowps_enable_invalid_username_lockdown')=='1')
-                {
-                    $this->lock_the_user($username);
-                }
-            }
-            if($aio_wp_security->configs->get_value('aiowps_set_generic_login_msg')=='1')
-            {
-                //Return generic error message if configured
-                return new WP_Error('authentication_failed', __('<strong>ERROR</strong>: Invalid login credentials.', 'aiowpsecurity'));
-            } else
-            {
-                return new WP_Error('invalid_username', __('<strong>ERROR</strong>: Invalid username.', 'aiowpsecurity'));
-            }
+		add_action('set_auth_cookie', array($this, 'handle_logged_in_user'), 10, 4);
+
+		//cron job to remove expired users from logged_in table
+		add_action('aios_delete_expired_logged_in_users_event', array($this, 'delete_expired_logged_in_users'));
+
+		add_filter('retrieve_password_message', array($this, 'aiowps_retrieve_password_message'), 10, 1);
 	}
-        
-        $userdata = apply_filters('wp_authenticate_user', $userdata, $password); //Existing WP core code
-        if ( is_wp_error($userdata) ) { //Existing WP core code
-                return $userdata;
-        }
 
-        if ( !wp_check_password($password, $userdata->user_pass, $userdata->ID) ) 
-        {
-            //This means wrong password was entered
-            $this->increment_failed_logins($username);
-            if($aio_wp_security->configs->get_value('aiowps_enable_login_lockdown')=='1')
-            {
-                if($login_attempts_permitted <= $this->get_login_fail_count())
-                {
-                    $this->lock_the_user($username);
-                }
-            }
-            if($aio_wp_security->configs->get_value('aiowps_set_generic_login_msg')=='1')
-            {
-                //Return generic error message if configured
-                return new WP_Error('authentication_failed', __('<strong>ERROR</strong>: Invalid login credentials.', 'aiowpsecurity'));
-            } else 
-            {
-                return new WP_Error('incorrect_password', sprintf(__('<strong>ERROR</strong>: Incorrect password. <a href="%s" title="Password Lost and Found">Lost your password</a>?', 'aiowpsecurity'), site_url('wp-login.php?action=lostpassword', 'login')));
-            }
-        }
-        
-        //Check if auto pending new account status feature is enabled
-        if ($aio_wp_security->configs->get_value('aiowps_enable_manual_registration_approval') == '1')
-        {
-                $cap_key_name = $wpdb->prefix.'capabilities';
-                $user_meta_info = get_user_meta($userdata->ID, 'aiowps_account_status', TRUE);
-                if ($user_meta_info == 'pending'){
-                    //Return generic error message if configured
-                    return new WP_Error('authentication_failed', __('<strong>ACCOUNT PENDING</strong>: Your account is currently not active. An administrator needs to activate your account before you can login.', 'aiowpsecurity'));
-                }
-        }
-        $user =  new WP_User($userdata->ID);
-        return $user;
-    }
-    
-    /*
-     * This function queries the aiowps_login_lockdown table.
-     * If the release_date has not expired AND the current visitor IP addr matches
-     * it will return a record 
-     */
-    function check_locked_user()
-    {
-        global $wpdb;
-        $login_lockdown_table = AIOWPSEC_TBL_LOGIN_LOCKDOWN;
-        $ip = AIOWPSecurity_Utility_IP::get_user_ip_address(); //Get the IP address of user
-        $ip_range = AIOWPSecurity_Utility_IP::get_sanitized_ip_range($ip); //Get the IP range of the current user
-        $locked_user = $wpdb->get_row("SELECT * FROM $login_lockdown_table " .
-                                        "WHERE release_date > now() AND " .
-                                        "failed_login_ip LIKE '" . esc_sql($ip_range) . "%'", ARRAY_A);
-        return $locked_user;
-    }
+	/**
+	 * Check whether the admin page is to display disable login lockdown by const notice.
+	 *
+	 * @return boolean True if the notice will be displayed, Otherwise false.
+	 */
+	private function is_admin_page_to_display_disable_login_lockdown_by_const_notice() {
+		global $pagenow;
+		if (in_array($pagenow, array('index.php', 'plugins.php'))) {
+			return true;
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- PCP warning. Ignore.
+		} elseif (('admin.php' == $pagenow && isset($_GET['page']) && false !== strpos(sanitize_title(wp_unslash($_GET['page'])), AIOWPSEC_MENU_SLUG_PREFIX)) && !$this->is_locked_ip_addresses_tab_admin_page()) {
+			return true;
+		}
+		return false;
+	}
 
-    /*
-     * This function queries the aiowps_failed_logins table and returns the number of failures for current IP range within allowed failure period
-     */
-    function get_login_fail_count()
-    {
-        global $wpdb, $aio_wp_security;
-        $failed_logins_table = AIOWPSEC_TBL_FAILED_LOGINS;
-        $login_retry_interval = $aio_wp_security->configs->get_value('aiowps_retry_time_period');
-        $ip = AIOWPSecurity_Utility_IP::get_user_ip_address(); //Get the IP address of user
-        $ip_range = AIOWPSecurity_Utility_IP::get_sanitized_ip_range($ip); //Get the IP range of the current user
-        $login_failures = $wpdb->get_var("SELECT COUNT(ID) FROM $failed_logins_table " . 
-                                "WHERE failed_login_date + INTERVAL " .
-                                $login_retry_interval . " MINUTE > now() AND " . 
-                                "login_attempt_ip LIKE '" . esc_sql($ip_range) . "%'");
-        return $login_failures;
-    }
+	/**
+	 * Check whether the admin page is Locked IP Addresses Tab page.
+	 *
+	 * @return boolean True if is Locked IP Addresses Tab page, Otherwise false.
+	 */
+	private function is_locked_ip_addresses_tab_admin_page() {
+		global $pagenow;
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- PCP warning. No nonce.
+		return ('admin.php' == $pagenow && isset($_GET['page']) && 'aiowpsec' == $_GET['page'] && isset($_GET['tab']) && 'locked-ip' == $_GET['tab']);
+	}
 
-    /*
-     * Adds an entry to the aiowps_lockdowns table
-     */
-    function lock_the_user($username='')
-    {
-        global $wpdb, $aio_wp_security;
-        $login_lockdown_table = AIOWPSEC_TBL_LOGIN_LOCKDOWN;
-        $lockout_time_length = $aio_wp_security->configs->get_value('aiowps_lockout_time_length');
-        $ip = AIOWPSecurity_Utility_IP::get_user_ip_address(); //Get the IP address of user
-        $ip_range = AIOWPSecurity_Utility_IP::get_sanitized_ip_range($ip); //Get the IP range of the current user
-        $username = sanitize_user($username);
-	$user = get_user_by('login',$username); //Returns WP_User object if exists
-        $ip_range = apply_filters('aiowps_before_lockdown', $ip_range);
-        if ($user)
-        {
-            //If the login attempt was made using a valid user set variables for DB storage later on
-            $user_id = $user->ID;
-        } else {
-            //If the login attempt was made using a non-existent user then let's set user_id to blank and record the attempted user login name for DB storage later on
-            $user_id = '';
-        }
-        $ip_range_str = esc_sql($ip_range).'.*';
-        $insert = "INSERT INTO " . $login_lockdown_table . " (user_id, user_login, lockdown_date, release_date, failed_login_IP) " .
-                        "VALUES ('" . $user_id . "', '" . $username . "', now(), date_add(now(), INTERVAL " .
-                        $lockout_time_length . " MINUTE), '" . $ip_range_str . "')";
-        $result = $wpdb->query($insert);
-        if ($result > 0)
-        {
-            do_action('aiowps_lockdown_event', $ip_range, $username);
-            $this->send_ip_lock_notification_email($username, $ip_range, $ip);
-            $aio_wp_security->debug_logger->log_debug("The following IP address range has been locked out for exceeding the maximum login attempts: ".$ip_range,2);//Log the lockdown event
-        }
-        else if ($result == FALSE)
-        {
-            $aio_wp_security->debug_logger->log_debug("Error inserting record into ".$login_lockdown_table,4);//Log the highly unlikely event of DB error
-        }
-    }
+	/**
+	 * Displays admin to disable lockdown message.
+	 *
+	 * @return Void
+	 */
+	public function disable_login_lockdown_by_const_notice() {
 
-    /*
-     * Adds an entry to the aiowps_failed_logins table
-     */
-    function increment_failed_logins($username='')
-    {
-        global $wpdb, $aio_wp_security;
-        //$login_attempts_permitted = $aio_wp_security->configs->get_value('aiowps_max_login_attempts');
-        //$lockout_time_length = $aio_wp_security->configs->get_value('aiowps_lockout_time_length');
-        $login_fails_table = AIOWPSEC_TBL_FAILED_LOGINS;
-        $ip = AIOWPSecurity_Utility_IP::get_user_ip_address(); //Get the IP address of user
-        $ip_range = AIOWPSecurity_Utility_IP::get_sanitized_ip_range($ip); //Get the IP range of the current user
-        
-        $username = sanitize_user($username);
-	$user = get_user_by('login',$username); //Returns WP_User object if it exists
-        if ($user)
-        {
-            //If the login attempt was made using a valid user set variables for DB storage later on
-            $user_id = $user->ID;
-        } else {
-            //If the login attempt was made using a non-existent user then let's set user_id to blank and record the attempted user login name for DB storage later on
-            $user_id = '';
-        }
-        $ip_range_str = esc_sql($ip_range).'.*';
-        $insert = "INSERT INTO " . $login_fails_table . " (user_id, user_login, failed_login_date, login_attempt_ip) " .
-                        "VALUES ('" . $user_id . "', '" . $username . "', now(), '" . $ip_range_str . "')";
-        $result = $wpdb->query($insert);
-        if ($result == FALSE)
-        {
-            $aio_wp_security->debug_logger->log_debug("Error inserting record into ".$login_fails_table,4);//Log the highly unlikely event of DB error
-        }
+		if (!AIOWPSecurity_Utility_Permissions::has_manage_cap()) {
+			return;
+		}
 
-    }
+		echo '<div class="notice notice-error">
+					<p>'.
+						esc_html__('You have disabled login lockout by defining the AIOS_DISABLE_LOGIN_LOCKOUT constant value as true, and the login lockout setting has enabled it.', 'all-in-one-wp-security-and-firewall') . ' ' .
+						/* translators: 1: Locked IP Addresses admin page link */
+						sprintf(esc_html__('Delete your login lockout IP from %s and define the AIOS_DISABLE_LOGIN_LOCKOUT constant value as false.', 'all-in-one-wp-security-and-firewall'),
+							'<a href="' . esc_url(admin_url('admin.php?page=aiowpsec&tab=locked-ip')) . '">' . esc_html__('Locked IP addresses', 'all-in-one-wp-security-and-firewall') . '</a>'
+						).
+					'</p>
+				</div>';
+	}
 
-    /*
-     * This function queries the aiowps_failed_logins table and returns the number of failures for current IP range within allowed failure period
-     */
-    function send_ip_lock_notification_email($username, $ip_range, $ip)
-    {
-        global $aio_wp_security;
-        $email_notification_enabled = $aio_wp_security->configs->get_value('aiowps_enable_email_notify');
-        $to_email_address = $aio_wp_security->configs->get_value('aiowps_email_address');
-        $email_msg = '';
-        if ($email_notification_enabled == 1)
-        {
-            $subject = '['.get_option('siteurl').'] '. __('Site Lockout Notification','aiowpsecurity');
-            $email_msg .= __('A lockdown event has occurred due to too many failed login attempts or invalid username:','aiowpsecurity')."\n";
-            $email_msg .= __('Username: '.($username?$username:"Unknown"),'aiowpsecurity')."\n";
-            $email_msg .= __('IP Address: '.$ip,'aiowpsecurity')."\n\n";
-            $email_msg .= __('IP Range: '.$ip_range.'.*','aiowpsecurity')."\n\n";
-            $email_msg .= __('Log into your site\'s WordPress administration panel to see the duration of the lockout or to unlock the user.','aiowpsecurity')."\n";
-            $email_header = 'From: '.get_bloginfo( 'name' ).' <'.get_bloginfo('admin_email').'>' . "\r\n\\";
-            $sendMail = wp_mail($to_email_address, $subject, $email_msg, $email_header);
-        }
-    }
+	/**
+	 * Terminate the execution via wp_die with 503 status code, if current
+	 * user's IP is currently locked.
+	 *
+	 * @global AIO_WP_Security $aio_wp_security
+	 * @param WP_Error|WP_User $user
+	 * @return WP_User
+	 */
+	public function block_ip_if_locked($user) {
+		global $aio_wp_security;
 
-    
-    /*
-     * This function generates a special random string and inserts into the lockdown table for the relevant user
-     * It then generates an unlock request link which will be used to send to the user
-     */
-    static function generate_unlock_request_link($ip_range)
-    {
-        //Get the locked user row from lockdown table
-        global $wpdb, $aio_wp_security;
-        $unlock_link = '';
-        $lockdown_table_name = AIOWPSEC_TBL_LOGIN_LOCKDOWN;
-        $secret_rand_key = (md5(uniqid(rand(), true)));
-        $sql = "UPDATE $lockdown_table_name SET unlock_key = '$secret_rand_key' WHERE release_date > now() AND failed_login_ip LIKE '%".esc_sql($ip_range)."%'";
-        //$res = $wpdb->get_results("SELECT * FROM $lockdown_table_name WHERE release_date > now() AND user_login = '$username'", ARRAY_A);
-        $res = $wpdb->query($sql);
-        if($res == NULL){
-            $aio_wp_security->debug_logger->log_debug("No locked user found with IP range ".$ip_range,4);
-            return false;
-        }else{
-            $query_param = array('aiowps_auth_key'=>$secret_rand_key);
-            $wp_site_url = AIOWPSEC_WP_URL;
-            $unlock_link = add_query_arg($query_param, $wp_site_url); 
-        }
-        return $unlock_link;
-    }
+		// Allow users to login when disable AIOWPS_DISABLE_LOCK_DOWN defined true
+		if ($aio_wp_security->is_login_lockdown_by_const()) {
+			return $user;
+		}
 
-    /*
-     * This function will process an unlock request when someone clicks on the special URL
-     * It will check if the special random code matches that in lockdown table for the relevant user
-     * If so, it will unlock the user
-     */
-    static function process_unlock_request($unlock_key)
-    {
-        global $wpdb, $aio_wp_security;
-        $lockdown_table_name = AIOWPSEC_TBL_LOGIN_LOCKDOWN;
-        
-        $unlock_command = "UPDATE ".$lockdown_table_name." SET release_date = now() WHERE unlock_key = '".$unlock_key."'";
-        $result = $wpdb->query($unlock_command);
-        if($result === false)
-        {
-            $aio_wp_security->debug_logger->log_debug("Error unlocking user with unlock_key ".$unlock_key,4);
-        }
-        else
-        {
-            AIOWPSecurity_Utility::redirect_to_url(wp_login_url());
-        }
-    }
-    
-    /*
-     * This function sends an unlock request email to a locked out user
-     */
-    static function send_unlock_request_email($email, $unlock_link)
-    {
-        global $aio_wp_security;
-        $to_email_address = $email;
-        $email_msg = '';
-        $subject = '['.get_option('siteurl').'] '. __('Unlock Request Notification','aiowpsecurity');
-        $email_msg .= __('You have requested for the account with email address '.$email.' to be unlocked. Please click the link below to unlock your account:','aiowpsecurity')."\n";
-        $email_msg .= __('Unlock link: '.$unlock_link,'aiowpsecurity')."\n\n";
-        $email_msg .= __('After clicking the above link you will be able to login to the WordPress administration panel.','aiowpsecurity')."\n";
-        $email_header = 'From: '.get_bloginfo( 'name' ).' <'.get_bloginfo('admin_email').'>' . "\r\n\\";
-        $sendMail = wp_mail($to_email_address, $subject, $email_msg, $email_header);
-    }
-    
-    /*
-     * This function will check the settings and log the user after the configured time period
-     */
-    function aiowps_force_logout_action_handler()
-    {
-        global $aio_wp_security;
-        //$aio_wp_security->debug_logger->log_debug("Force Logout - Checking if any user need to be logged out...");
-        if($aio_wp_security->configs->get_value('aiowps_enable_forced_logout')=='1') //if this feature is enabled then do something
-        {
-            if(is_user_logged_in())
-            {
-                $current_user = wp_get_current_user();
-                $user_id = $current_user->ID;
-                $current_time = current_time('mysql');
-                $login_time = $this->get_wp_user_last_login_time($user_id);
-                $diff = strtotime($current_time) - strtotime($login_time);
-                $logout_time_interval_value = $aio_wp_security->configs->get_value('aiowps_logout_time_period');
-                $logout_time_interval_val_seconds = $logout_time_interval_value * 60;
-                if($diff > $logout_time_interval_val_seconds)
-                {
-                    $aio_wp_security->debug_logger->log_debug("Force Logout - This user logged in more than (".$logout_time_interval_value.") minutes ago. Doing a force log out for the user with username: ".$current_user->user_login);
-                    $this->wp_logout_action_handler(); //this will register the logout time/date in the logout_date column
-                    
-                    $curr_page_url = AIOWPSecurity_Utility::get_current_page_url();
-                    $after_logout_payload = 'redirect_to='.$curr_page_url.'&msg='.$this->key_login_msg.'=session_expired';
-                    $encrypted_payload = base64_encode($after_logout_payload);
-                    $logout_url = AIOWPSEC_WP_URL.'?aiowpsec_do_log_out=1';
-                    $logout_url = AIOWPSecurity_Utility::add_query_data_to_url($logout_url, 'al_additional_data', $encrypted_payload);
-                    AIOWPSecurity_Utility::redirect_to_url($logout_url);
-                }
-            }
-        }
-    }
-    
-    function get_wp_user_last_login_time($user_id)
-    {
-        $last_login = get_user_meta($user_id, 'last_login_time', true);
-        return $last_login;
-    }
+		$user_locked = $this->check_locked_user();
+		if (null != $user_locked) {
+			$aio_wp_security->debug_logger->log_debug("Login attempt from blocked IP range - ".$user_locked['failed_login_ip'], 2);
+			// Allow the error message to be filtered.
+			/* translators: %s: Error notification with strong HTML tag. */
+			$error_msg = apply_filters('aios_ip_blocked_error_msg', sprintf(__('%s: Access from your IP address has been blocked for security reasons.', 'all-in-one-wp-security-and-firewall'), '<strong>' . __('ERROR', 'all-in-one-wp-security-and-firewall') . '</strong>') . ' ' . __('Please contact the administrator.', 'all-in-one-wp-security-and-firewall'));
+			// If unlock requests are allowed, add the "Request Unlock" button to the message.
+			$unlock_form = '';
+			if ($aio_wp_security->configs->get_value('aiowps_allow_unlock_requests') == '1') {
+				$unlock_form = $this->get_unlock_request_form();
+				$error_msg .= $unlock_form;
+			}
+			$error_msg = apply_filters('aios_ip_blocked_output_page', $error_msg, $unlock_form); //filter the complete output of the locked page
+			// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- PCP Error. Can not escape form html inside $error_msg.
+			wp_die($error_msg, esc_html__('Service temporarily unavailable', 'all-in-one-wp-security-and-firewall'), 503);
+		} else {
+			return $user;
+		}
+	}
 
-    function wp_login_action_handler($user_login, $user) 
-    {
-        global $wpdb, $aio_wp_security;
-        $login_activity_table = AIOWPSEC_TBL_USER_LOGIN_ACTIVITY;
-        $login_date_time = current_time('mysql');
-        update_user_meta($user->ID, 'last_login_time', $login_date_time); //store last login time in meta table
-        $curr_ip_address = AIOWPSecurity_Utility_IP::get_user_ip_address();
-        $insert = "INSERT INTO " . $login_activity_table . " (user_id, user_login, login_date, login_ip) " .
-                        "VALUES ('" . $user->ID . "', '" . $user_login . "', '" . $login_date_time . "', '" . $curr_ip_address . "')";
-        $result = $wpdb->query($insert);
-        if ($result == FALSE)
-        {
-            $aio_wp_security->debug_logger->log_debug("Error inserting record into ".$login_activity_table,4);//Log the highly unlikely event of DB error
-        }
-        
-    }
+	/**
+	 * Check login CAPTCHA (if enabled).
+	 *
+	 * @global AIO_WP_Security $aio_wp_security
+	 * @param WP_Error|WP_User $user
+	 * @return WP_Error|WP_User
+	 */
+	public function check_captcha($user) {
+		global $aio_wp_security;
+		if (is_wp_error($user) || $aio_wp_security->is_login_lockdown_by_const()) {
+			// Authentication has failed already at some earlier step.
+			return $user;
+		}
 
-    function check_user_logged_in($user_login) 
-    {
-          // get the online users list
-        $logged_in_users = get_transient('users_online');
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- PCP warning. No nonce.
+		if (! (isset($_POST['log']) && isset($_POST['pwd']))) {
+			// XML-RPC authentication (not via wp-login.php), nothing to do here.
+			return $user;
+		}
 
-        //If user is in the transient list and last activity was less than 15 minutes ago they are classed as being online
-        return isset($logged_in_users[$user_id]) && ($logged_in_users[$user_id]['last_activity'] > (current_time('timestamp') - (15 * 60)));
+		if ($aio_wp_security->configs->get_value('aiowps_enable_login_captcha') != '1') {
+			// CAPTCHA not enabled, nothing to do here.
+			return $user;
+		}
 
-    }
+		/* translators: %s: Error notification with strong HTML tag. */
+		$captcha_error = new WP_Error('authentication_failed', sprintf(__('%s: Your answer was incorrect - please try again.', 'all-in-one-wp-security-and-firewall'), '<strong>' . __('ERROR', 'all-in-one-wp-security-and-firewall') . '</strong>'));
+		$verify_captcha = $aio_wp_security->captcha_obj->verify_captcha_submit();
+		if (false === $verify_captcha) {
+			return $captcha_error;
+		}
+		return $user;
+	}
 
-    /**
-     * The handler for logout events, ie, uses the WP "clear_auth_cookies" action.
-     
-     * Modifies the login activity record for the current user by registering the logout time/date in the logout_date column.
-     * (NOTE: Because of the way we are doing a force logout, the "clear_auth_cookies" hook does not fire.
-     * upon auto logout. The current workaround is to call this function directly from the aiowps_force_logout_action_handler() when 
-     * an auto logout occurs due to the "force logout" feature). 
-     *
-     */
-    function wp_logout_action_handler() 
-    {
-        global $wpdb, $aio_wp_security;
-        $current_user = wp_get_current_user();
-        $ip_addr = AIOWPSecurity_Utility_IP::get_user_ip_address();
-        $user_id = $current_user->ID;
-        //Clean up transients table
-        $this->update_user_online_transient($user_id, $ip_addr);
+	/**
+	 * Check, whether $user needs to be manually approved by site admin yet.
+	 *
+	 * @global AIO_WP_Security $aio_wp_security
+	 * @param WP_Error|WP_User $user
+	 * @return WP_Error|WP_User
+	 */
+	public function check_manual_registration_approval($user) {
+		global $aio_wp_security;
+		if (!($user instanceof WP_User)) {
+			// Not a WP_User - nothing to do here.
+			return $user;
+		}
+		//Check if auto pending new account status feature is enabled
+		if ($aio_wp_security->configs->get_value('aiowps_enable_manual_registration_approval') == '1') {
+			$aiowps_account_status = get_user_meta($user->ID, 'aiowps_account_status', true);
+			if ('pending' == $aiowps_account_status) {
+				// Account needs to be activated yet
+				/* translators: %s: Notification with strong HTML tag. */
+				return new WP_Error('account_pending', sprintf(__('%s: Your account is currently not active.', 'all-in-one-wp-security-and-firewall'), '<strong>' . __('ACCOUNT PENDING', 'all-in-one-wp-security-and-firewall') . '</strong>') . ' '. __('An administrator needs to activate your account before you can login.', 'all-in-one-wp-security-and-firewall'));
+			}
+		}
+		return $user;
+	}
 
-        $login_activity_table = AIOWPSEC_TBL_USER_LOGIN_ACTIVITY;
-        $logout_date_time = current_time('mysql');
-        $data = array('logout_date' => $logout_date_time);
-        $where = array('user_id' => $user_id,
-                        'login_ip' => $ip_addr,
-                        'logout_date' => '0000-00-00 00:00:00');
-        $result = $wpdb->update($login_activity_table, $data, $where);
-        if ($result == FALSE)
-        {
-            $aio_wp_security->debug_logger->log_debug("Error inserting record into ".$login_activity_table,4);//Log the highly unlikely event of DB error
-        }
-    }
+	/**
+	 * Handle post authentication steps (in case of failed login):
+	 * - increment number of failed logins for $username
+	 * - (optionally) lock the user
+	 * - (optionally) display a generic error message
+	 *
+	 * @global AIO_WP_Security $aio_wp_security
+	 * @param WP_Error|WP_User $user
+	 * @param string           $username
+	 * @param string           $password
+	 * @return WP_Error|WP_User
+	 */
+	public function post_authenticate($user, $username, $password) {
+		global $aio_wp_security;
+		if (!is_wp_error($user)) {
+			// Authentication has been successful, there's nothing to do here.
+			return $user;
+		}
+		if (empty($username) || empty($password)) {
+			// Neither log nor block login attempts with empty username or password.
+			return $user;
+		}
+		if ($user->get_error_code() === 'account_pending') {
+			// Neither log nor block users attempting to log in before their registration is approved.
+			return $user;
+		}
+		// Login failed for non-trivial reason
+		AIOWPSecurity_Audit_Events::event_failed_login($username);
+		if ($aio_wp_security->configs->get_value('aiowps_enable_login_lockdown') == '1') {
+			$is_whitelisted = false;
+			//check if lockout whitelist enabled
+			if ($aio_wp_security->configs->get_value('aiowps_lockdown_enable_whitelisting') == '1') {
+				$whitelisted_ips = $aio_wp_security->configs->get_value('aiowps_lockdown_allowed_ip_addresses');
+				$is_whitelisted = AIOWPSecurity_Utility_IP::is_userip_whitelisted($whitelisted_ips);
+			}
 
-    /**
-     * This will clean up the "users_online" transient entry for the current user. 
-     *
-     */
-    function update_user_online_transient($user_id, $ip_addr) 
-    {
-        global $aio_wp_security;
-        $logged_in_users = (AIOWPSecurity_Utility::is_multisite_install() ? get_site_transient('users_online') : get_transient('users_online'));
-        //$logged_in_users = get_transient('users_online');
-        if ($logged_in_users === false || $logged_in_users == NULL)
-        {
-            return;
-        }
-        $j = 0;
-        foreach ($logged_in_users as $value)
-        {
-            if ($value['user_id'] == $user_id && strcmp($value['ip_address'], $ip_addr) == 0)
-            {
-                unset($logged_in_users[$j]);
-                break;
-            }
-            $j++;
-        }
-        //Save the transient
-        AIOWPSecurity_Utility::is_multisite_install() ? set_site_transient('users_online', $logged_in_users, 30 * 60) : set_transient('users_online', $logged_in_users, 30 * 60);
-        //set_transient('users_online', $logged_in_users, 30 * 60); //Set transient with the data obtained above and also set the expiry to 30min
-        return;
-    }
-    
-    /**
-     * The handler for the WP "login_message" filter
-     * Adds custom messages to the other messages that appear above the login form.
-     *
-     * NOTE: This method is automatically called by WordPress for displaying
-     * text above the login form.
-     *
-     * @param string $message  the output from earlier login_message filters
-     * @return string
-     *
-     */
-    function aiowps_login_message($message = '') 
-    {
-        global $aio_wp_security;
-        $msg = '';
-        if(isset($_GET[$this->key_login_msg]) && !empty($_GET[$this->key_login_msg]))
-        {
-            $logout_msg = strip_tags($_GET[$this->key_login_msg]);
-        }
-        if (!empty($logout_msg))
-        {
-            switch ($logout_msg) {
-                    case 'session_expired':
-                            $msg = sprintf(__('Your session has expired because it has been over %d minutes since your last login.', 'aiowpsecurity'), $aio_wp_security->configs->get_value('aiowps_logout_time_period'));
-                            $msg .= ' ' . __('Please log back in to continue.', 'aiowpsecurity');
-                            break;
-                    case 'admin_user_changed':
-                            $msg = __('You were logged out because you just changed the "admin" username.', 'aiowpsecurity');
-                            $msg .= ' ' . __('Please log back in to continue.', 'aiowpsecurity');
-                            break;
-                    default:
-            }
-        }
-        if (!empty($msg))
-        {
-            $msg = htmlspecialchars($msg, ENT_QUOTES, 'UTF-8');
-            $message .= '<p class="login message">'. $msg . '</p>';
-        }
-        return $message;
-    }
-    
-    //This function will generate an unlock request button which to be inserted inside the wp-login form when user gets locked out
-    function insert_unlock_request_form()
-    {
-        global $aio_wp_security;
-        $unlock_request_form = '';
-        //Let's encode some hidden data and make a form
-        $unlock_secret_string = $aio_wp_security->configs->get_value('aiowps_unlock_request_secret_key');
-        $current_time = time();
-        $enc_result = base64_encode($current_time.$unlock_secret_string);
-        
-        $unlock_request_form .= '<div style="padding-bottom:10px;"><input type="hidden" name="aiowps-unlock-string-info" id="aiowps-unlock-string-info" value="'.$enc_result.'" />';
-        $unlock_request_form .= '<input type="hidden" name="aiowps-unlock-temp-string" id="aiowps-unlock-temp-string" value="'.$current_time.'" />';
-        $unlock_request_form .= '<button type="submit" name="aiowps_unlock_request" class="button">'.__('Request Unlock', 'aiowpsecurity').'</button></div>';
-        echo $unlock_request_form;
-    }
-    
+			if (false === $is_whitelisted) {
+				// Too many failed logins from user's IP?
+				$login_attempts_permitted = absint($aio_wp_security->configs->get_value('aiowps_max_login_attempts'));
+				$too_many_failed_logins = $login_attempts_permitted <= $this->get_login_fail_count();
+
+				// Is an invalid username or email the reason for login error?
+				$invalid_username = ($user->get_error_code() === 'invalid_username' || $user->get_error_code() == 'invalid_email');
+				// Should an invalid username be immediately locked?
+				$invalid_username_lockdown = $aio_wp_security->configs->get_value('aiowps_enable_invalid_username_lockdown') == '1';
+				$lock_invalid_username = $invalid_username && $invalid_username_lockdown;
+
+				// Should an invalid username be blocked as per blacklist?
+				$instant_lockout_users_list = $aio_wp_security->configs->get_value('aiowps_instantly_lockout_specific_usernames');
+				if (!is_array($instant_lockout_users_list)) {
+					$instant_lockout_users_list = array();
+				}
+				$username_blacklisted = $invalid_username && in_array($username, $instant_lockout_users_list);
+
+				$lock_reasons = array();
+				if ($too_many_failed_logins) {
+					$lock_reasons[] = 'too_many_failed_logins';
+				}
+				if ($lock_invalid_username) {
+					$lock_reasons[] = 'invalid_username';
+				}
+				if ($username_blacklisted) {
+					$lock_reasons[] = 'username_blacklisted';
+				}
+				if ($lock_reasons) {
+					$this->lock_the_user($username, implode(',', $lock_reasons));
+				}
+			}
+		}
+
+		if ($aio_wp_security->configs->get_value('aiowps_set_generic_login_msg') == '1') {
+			// Return generic error message if configured
+			return new WP_Error('authentication_failed', __('<strong>ERROR</strong>: Invalid login credentials.', 'all-in-one-wp-security-and-firewall'));
+		}
+		return $user;
+	}
+	/**
+	 * This function queries the aiowps_login_lockdown table.
+	 * If the release_date has not expired AND the current visitor IP addr matches
+	 * it will return a record
+	 */
+	public function check_locked_user() {
+		global $wpdb;
+		$login_lockdown_table = AIOWPSEC_TBL_LOGIN_LOCKOUT;
+		$ip = AIOWPSecurity_Utility_IP::get_user_ip_address(); //Get the IP address of user
+		if (empty($ip)) return false;
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery -- PCP warning. Ignore.
+		$locked_user = $wpdb->get_row($wpdb->prepare("SELECT * FROM $login_lockdown_table WHERE `released` > UNIX_TIMESTAMP() AND `failed_login_ip` = %s", $ip), ARRAY_A);
+		return $locked_user;
+	}
+	/**
+	 * This function queries the aiowps_audit_log table and returns the number of failures for current IP range within allowed failure period
+	 */
+	public function get_login_fail_count() {
+
+		global $wpdb, $aio_wp_security;
+		
+		$audit_log_table = AIOWPSEC_TBL_AUDIT_LOG;
+		$login_retry_interval = $aio_wp_security->configs->get_value('aiowps_retry_time_period') * 60;
+		$now = time();
+		$ip = AIOWPSecurity_Utility_IP::get_user_ip_address(); // Get the users IP address
+
+		if (empty($ip)) return false;
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery -- PCP warning. Ignore.
+		$login_failures = $wpdb->get_var("SELECT COUNT(ID) FROM $audit_log_table " . "WHERE created + " . esc_sql($login_retry_interval) . " > '" . esc_sql($now) . "' AND " . "ip = '" . esc_sql($ip) . "' AND event_type = 'failed_login'");
+		return $login_failures;
+	}
+
+	/**
+	 * Get lockout time dynamically multiplied with default lockout time
+	 *
+	 * @return Integer get lockout time length.
+	 */
+	public function get_dynamic_lockout_time_length() {
+		global $aio_wp_security;
+
+		$login_fail_count = $this->get_login_fail_count();
+		$lockout_time_default = $aio_wp_security->configs->get_value('aiowps_lockout_time_length');
+		if (!is_numeric($lockout_time_default)) {
+			$lockout_time_default = 5;
+		}
+		$lockout_time_max = $aio_wp_security->configs->get_value('aiowps_max_lockout_time_length');
+		if (!is_numeric($lockout_time_max)) {
+			$lockout_time_max = 60;
+		}
+		$lockout_time_length = (int) ($login_fail_count > 0 ? (3 * $lockout_time_default * ($login_fail_count + 1)) : $lockout_time_default);
+
+		return $lockout_time_length >= $lockout_time_max ? $lockout_time_max : $lockout_time_length;
+	}
+
+	/**
+	 * Adds an entry to the `aiowps_login_lockdown` table.
+	 *
+	 * @param string $username              User's username or email
+	 * @param string $lock_reason
+	 * @param bool   $is_lockout_email_sent flag for lockout email send
+	 */
+	public function lock_the_user($username, $lock_reason = 'login_fail', $is_lockout_email_sent = 0) {
+		global $aio_wp_security;
+		$login_lockdown_table = AIOWPSEC_TBL_LOGIN_LOCKOUT;
+		$lock_minutes = $this->get_dynamic_lockout_time_length();
+		$ip = AIOWPSecurity_Utility_IP::get_user_ip_address(); //Get the IP address of user
+		if (empty($ip)) return;
+		$username = sanitize_user($username, true); // Sanitize as a username
+		$ip_range = AIOWPSecurity_Utility_IP::get_sanitized_ip_range($ip); //Get the IP range of the current user
+		$user = is_email($username) ? get_user_by('email', $username) : get_user_by('login', $username); //Returns WP_User object if exists
+		$ip_range = apply_filters('aios_before_lockdown', $ip_range);
+		if ($user) {
+			//If the login attempt was made using a valid user set variables for DB storage later on
+			$user_id = $user->ID;
+		} else {
+			//If the login attempt was made using a non-existent user then let's set user_id to blank and record the attempted user login name for DB storage later on
+			$user_id = 0;
+		}
+
+		$lock_time = current_time('mysql', true);
+		$date = new DateTime($lock_time);
+		$add_interval = 'PT'.absint($lock_minutes).'M';
+		$date->add(new DateInterval($add_interval));
+		$release_time = $date->format('Y-m-d H:i:s');
+		$backtrace_log = '';
+		if ('1' == $aio_wp_security->configs->get_value('aiowps_enable_php_backtrace_in_email')) {
+			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_debug_backtrace, PHPCompatibility.FunctionUse.ArgumentFunctionsReportCurrentValue.NeedsInspection -- PCP and compatibility warnings. Safe to ignore.
+			$backtrace_log = AIOWPSecurity_Utility::normalise_call_stack_args(debug_backtrace());
+			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_print_r -- PCP warning. Ignore.
+			$backtrace_log = print_r($backtrace_log, true);
+		}
+		$is_lockout_email_sent = (1 == $aio_wp_security->configs->get_value('aiowps_enable_email_notify') ? 0 : -1);
+		$ip_lookup_result = AIOS_Helper::get_ip_reverse_lookup($ip);
+		$ip_lookup_result = wp_json_encode($ip_lookup_result);
+		if (false === $ip_lookup_result) $ip_lookup_result = null;
+
+		$lock_seconds = $lock_minutes * MINUTE_IN_SECONDS;
+		
+		$data = array(
+			'user_id' => $user_id,
+			'user_login' => $username,
+			'lockdown_date' => $lock_time,
+			'release_date' => $release_time,
+			'failed_login_IP' => $ip,
+			'lock_reason' => $lock_reason,
+			'is_lockout_email_sent' => $is_lockout_email_sent,
+			'backtrace_log' => $backtrace_log,
+			'ip_lookup_result' => $ip_lookup_result,
+			'lock_seconds' => $lock_seconds
+		);
+		
+		$result = AIOWPSecurity_Utility::add_lockout($data);
+
+		if (false === $result) {
+			$aio_wp_security->debug_logger->log_debug("Error inserting record into ".$login_lockdown_table, 4);
+		} else {
+			do_action('aios_lockdown_event', $ip_range, $username);
+			$aio_wp_security->debug_logger->log_debug("The following IP address range has been locked out for exceeding the maximum login attempts: ".$ip_range, 2);
+		}
+	}
+
+	/**
+	 * Send IP Lock notification.
+	 *
+	 * @param Array  $lockout_ips_list   have username, ip_range, ip
+	 * @param String $backtrace_filepath
+	 *
+	 * @return Boolean True if mail sent otherwise false.
+	 */
+	private function send_ip_lock_notification_email($lockout_ips_list = array(), $backtrace_filepath = '') {
+		global $aio_wp_security;
+		$send_mail = false;
+		if (0 != count($lockout_ips_list)) {
+			$email_notification_enabled = $aio_wp_security->configs->get_value('aiowps_enable_email_notify');
+			if (1 == $email_notification_enabled) {
+				$to_email_address = AIOWPSecurity_Utility::get_array_from_textarea_val($aio_wp_security->configs->get_value('aiowps_email_address'));
+				if (empty($to_email_address)) {
+					$to_email_address = array(get_site_option('admin_email'));
+				}
+				$subject = '['.get_option('home').'] '. __('Site Lockout Notification', 'all-in-one-wp-security-and-firewall');
+				$email_msg = __('User login lockout events had occurred due to too many failed login attempts or invalid username:', 'all-in-one-wp-security-and-firewall')."\n\n";
+			
+				foreach ($lockout_ips_list as $lockout_ip) {
+					// Prevent email clients from auto-linking URLs in the username.
+					$lockout_ip_username = str_replace(array('.', '@'), array('[.]', '[at]'), $lockout_ip['username']);
+					
+					/* translators: %s: User name. */
+					$email_msg .= sprintf(__('Username: %s', 'all-in-one-wp-security-and-firewall'), $lockout_ip_username) . "\n";
+
+					/* translators: %s: IP Address. */
+					$email_msg .= sprintf(__('IP address: %s', 'all-in-one-wp-security-and-firewall'), $lockout_ip['ip']) . "\n";
+					if ('' != $lockout_ip['ip_range']) {
+						/* translators: %s: IP Range. */
+						$email_msg .= sprintf(__('IP range: %s', 'all-in-one-wp-security-and-firewall'), $lockout_ip['ip_range']) . '.*' . "\n";
+					}
+					if (!empty($lockout_ip['ip_lookup_result'])) {
+						$ip_lookup_result = json_decode($lockout_ip['ip_lookup_result'], true);
+
+						$org = empty($ip_lookup_result['org']) ? __('Not Found', 'all-in-one-wp-security-and-firewall') : $ip_lookup_result['org'];
+						$as = empty($ip_lookup_result['as']) ? __('Not Found', 'all-in-one-wp-security-and-firewall') : $ip_lookup_result['as'];
+
+						/* translators: %s: Org. */
+						$email_msg .= sprintf(__('Org: %s', 'all-in-one-wp-security-and-firewall'), $org) . "\n";
+						/* translators: %s: AS. */
+						$email_msg .= sprintf(__('AS: %s', 'all-in-one-wp-security-and-firewall'), $as) . "\n";
+
+						$email_msg = apply_filters('aios_login_lockdown_email_message', $email_msg, $ip_lookup_result);
+					}
+					$email_msg .= "\n";
+				}
+			
+				$email_msg .= __("Log into your site WordPress administration panel to see the duration of the lockout or to unlock the user.", 'all-in-one-wp-security-and-firewall') . "\n";
+
+				$email_header = '';
+
+				$mail_data = array(
+					'to' => $to_email_address,
+					'subject' => $subject,
+					'message' => $email_msg,
+					'headers' => $email_header,
+					'attachments' => $backtrace_filepath
+				);
+
+				$send_mail = AIOWPSecurity_Reporting::notification($mail_data);
+
+				if (false === $send_mail) {
+					$ips_list = implode(', ', wp_list_pluck($lockout_ips_list, 'ip'));
+					$aio_wp_security->debug_logger->log_debug("Lockout notification email failed to send to " . implode(', ', $to_email_address) . " for IPs ".$ips_list, 4);
+				}
+			}
+		}
+		return $send_mail;
+	}
+
+	/**
+	 * Generates and returns an unlock request link which will be used to send to the user.
+	 *
+	 * @global type $wpdb
+	 * @global AIO_WP_Security $aio_wp_security
+	 *
+	 * @param type $ip_range
+	 * @param int  $user_id
+	 *
+	 * @return string or false on failure
+	 */
+	public static function generate_unlock_request_link($ip_range, $user_id) {
+		//Get the locked user row from locout table
+		global $wpdb, $aio_wp_security;
+		$lockout_table_name = AIOWPSEC_TBL_LOGIN_LOCKOUT;
+		$secret_rand_key = (md5(uniqid(wp_rand(), true)));
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery -- PCP wanting. Ignore.
+		$res = $wpdb->query($wpdb->prepare("UPDATE $lockout_table_name SET unlock_key = %s WHERE released > UNIX_TIMESTAMP() AND failed_login_ip LIKE %s AND user_id = %d", $secret_rand_key,  "%" . esc_sql($ip_range) . "%", $user_id));
+		if (!$res) { // 0 or false will be returned by $wpdb->query
+			$locked_user_data = get_userdata($user_id);
+			$locked_user_email = $locked_user_data ? $locked_user_data->user_email : '';
+			$aio_wp_security->debug_logger->log_debug("No locked entry was found in the database matching your IP address range " . $ip_range . " and user account " . $locked_user_email, 4);
+			return false;
+		} else {
+			// Check if unlock request or submitted from a WooCommerce account login page
+			if (isset($_POST['aiowps-woo-login'])) { // phpcs:ignore WordPress.Security.NonceVerification.Missing -- PCP warning. No nonce.
+				$date_time = current_time('mysql');
+				$data = array('date_time' => $date_time, 'meta_key1' => 'woo_unlock_request_key', 'meta_value1' => $secret_rand_key);
+				$aiowps_global_meta_tbl_name = AIOWPSEC_TBL_GLOBAL_META_DATA;
+				// phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.QuotedSimplePlaceholder, WordPress.DB.PreparedSQL.NotPrepared -- PCP error. Direct query required. Table name cannot be prepared pre WP 6.2.
+				$sql = $wpdb->prepare("INSERT INTO ".$aiowps_global_meta_tbl_name." (date_time, meta_key1, meta_value1, created) VALUES ('%s', '%s', '%s', UNIX_TIMESTAMP())", $data['date_time'], $data['meta_key1'], $data['meta_value1']);
+				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery -- PCP error. Prepared above.
+				$result = $wpdb->query($sql);
+				if (false === $result) {
+					$aio_wp_security->debug_logger->log_debug("generate_unlock_request_link() - Error inserting woo_unlock_request_key to AIOWPSEC_TBL_GLOBAL_META_DATA table for secret key ".$secret_rand_key, 4);
+				}
+			}
+			
+			return esc_url_raw(add_query_arg(array(
+				'aiowps_auth_key' => $secret_rand_key,
+				'_wpnonce' => wp_create_nonce('aios_unlock_request'),
+			), AIOWPSEC_WP_URL));
+		}
+		
+		return false;
+	}
+
+	/**
+	 * This function will process an unlock request when someone clicks on the special URL
+	 * It will check if the special random code matches that in lockdown table for the relevant user
+	 * If so, it will unlock the user
+	 *
+	 * @param string $unlock_key
+	 * @return void
+	 */
+	public static function process_unlock_request($unlock_key) {
+		global $wpdb, $aio_wp_security;
+		
+		if (empty($unlock_key)) {
+			$aio_wp_security->debug_logger->log_debug("Error -- attempted to unlock user with empty unlock_key", 4);
+			return;
+		}
+		
+		$lockout_table_name = AIOWPSEC_TBL_LOGIN_LOCKOUT;
+		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- PCP error. Direct query required. Table name cannot be prepared pre WP 6.2.
+		$unlock_command = $wpdb->prepare("UPDATE ".$lockout_table_name." SET released = UNIX_TIMESTAMP() WHERE unlock_key = %s", $unlock_key);
+		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery -- PCP error. Prepared above.
+		$result = $wpdb->query($unlock_command);
+		if (false === $result) {
+			$aio_wp_security->debug_logger->log_debug("Error unlocking user with unlock_key ".$unlock_key, 4);
+		} else {
+			// Now check if this unlock operation is for a WooCommerce login
+			$aiowps_global_meta_tbl_name = AIOWPSEC_TBL_GLOBAL_META_DATA;
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- PCP error. Direct query required. Table name cannot be prepared pre WP 6.2.
+			$sql = $wpdb->prepare("SELECT * FROM $aiowps_global_meta_tbl_name WHERE meta_key1=%s AND meta_value1=%s", 'woo_unlock_request_key', $unlock_key);
+			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery -- PCP error. Prepared above.
+			$woo_result = $wpdb->get_row($sql, OBJECT);
+			if (empty($woo_result)) {
+				$woo_unlock = false;
+			} else {
+				$woo_unlock = true;
+			}
+			if ($aio_wp_security->configs->get_value('aiowps_enable_rename_login_page')=='1') {
+				if (get_option('permalink_structure')) {
+					$home_url = trailingslashit(home_url());
+				} else {
+					$home_url = trailingslashit(home_url()) . '?';
+				}
+				if ($woo_unlock) {
+					$login_url = wc_get_page_permalink('myaccount'); //redirect to woo login page if applicable
+					//Now let's cleanup after ourselves and delete the woo-related row in the AIOWPSEC_TBL_GLOBAL_META_DATA table
+					// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- PCP warning. Ignore
+					$delete = $wpdb->delete($aiowps_global_meta_tbl_name, array('meta_key1' => 'woo_unlock_request_key', 'meta_value1' => $unlock_key));
+					if (false === $delete) {
+						$aio_wp_security->debug_logger->log_debug("process_unlock_request(): Error deleting row from AIOWPSEC_TBL_GLOBAL_META_DATA for meta_key1=woo_unlock_request_key and meta_value1=".$unlock_key, 4);
+					}
+				} else {
+					$login_url = $home_url.$aio_wp_security->configs->get_value('aiowps_login_page_slug');
+				}
+
+				AIOWPSecurity_Utility::redirect_to_url($login_url);
+			} else {
+				AIOWPSecurity_Utility::redirect_to_url(wp_login_url());
+			}
+		}
+	}
+
+	/**
+	 * This function sends an unlock request email to a locked out user
+	 *
+	 * @param string $email
+	 * @param string $unlock_link
+	 * @return void
+	 */
+	public static function send_unlock_request_email($email, $unlock_link) {
+		global $aio_wp_security;
+		$subject = '['.network_site_url().'] '. __('Unlock request notification', 'all-in-one-wp-security-and-firewall');
+		/* translators: 1: Email 2: Link */
+		$email_msg = sprintf(__('You have requested for the account with email address %s to be unlocked.', 'all-in-one-wp-security-and-firewall') . ' ' . __('Click the link below to unlock your account:', 'all-in-one-wp-security-and-firewall'), $email) . "\n" . sprintf(__('Unlock link: %s', 'all-in-one-wp-security-and-firewall'), $unlock_link) . "\n\n" . __('After pressing the above link you will be able to login to the WordPress administration panel.', 'all-in-one-wp-security-and-firewall') . "\n";
+
+		$mail_data = array(
+			'to' => $email,
+			'subject' => $subject,
+			'message' => $email_msg,
+		);
+
+		$send_mail = AIOWPSecurity_Reporting::notification($mail_data);
+
+		if (false === $send_mail) {
+			$aio_wp_security->debug_logger->log_debug("Unlock Request Notification email failed to send to " . $email, 4);
+		}
+	}
+
+	/**
+	 * Check the settings and log the user after the configured time period
+	 *
+	 * @param bool $return_url Optional. If true, the function returns the logout URL with a nonce.
+	 *                         Otherwise, it redirects to the logout URL. Default is false.
+	 *
+	 * @return void|string
+	 */
+	public function aios_force_logout_action_handler($return_url = false) {
+		global $aio_wp_security;
+		//$aio_wp_security->debug_logger->log_debug("Force Logout - Checking if any user need to be logged out...");
+		//if this feature is enabled then do something
+		if ('1' == $aio_wp_security->configs->get_value('aiowps_enable_forced_logout')) {
+			if (is_user_logged_in()) {
+				$current_user = wp_get_current_user();
+				$user_id = $current_user->ID;
+				$current_time = current_time('mysql', true);
+				$login_time = $this->get_wp_user_aiowps_last_login_time($user_id);
+				if (empty($login_time)) {
+					return;
+				}
+				$diff = strtotime($current_time) - strtotime($login_time);
+				$logout_time_interval_value = $aio_wp_security->configs->get_value('aiowps_logout_time_period');
+				$logout_time_interval_val_seconds = $logout_time_interval_value * 60;
+				if ($diff > $logout_time_interval_val_seconds) {
+					$aio_wp_security->debug_logger->log_debug("Force Logout - This user logged in more than (".$logout_time_interval_value.") minutes ago. Doing a force log out for the user with username: ".$current_user->user_login);
+					$this->wp_logout_action_handler($user_id, true); //this will register the logout time/date in the logout_date column
+
+
+					$curr_page_url = AIOWPSecurity_Utility::get_current_page_url();
+					$after_logout_payload = array('redirect_to' => $curr_page_url, 'msg' => $this->key_login_msg.'=session_expired');
+					//Save some of the logout redirect data to a transient
+					is_multisite() ? set_site_transient('aiowps_logout_payload', $after_logout_payload, 30 * 60) : set_transient('aiowps_logout_payload', $after_logout_payload, 30 * 60);
+					$logout_url = AIOWPSEC_WP_URL.'?aiowpsec_do_log_out=1';
+					$logout_url = AIOWPSecurity_Utility::add_query_data_to_url($logout_url, 'al_additional_data', '1');
+					$logout_url_with_nonce = html_entity_decode(wp_nonce_url($logout_url, 'aio_logout'));
+					if ($return_url) {
+						return $logout_url_with_nonce;
+					}
+					AIOWPSecurity_Utility::redirect_to_url($logout_url_with_nonce);
+				}
+			}
+		}
+	}
+
+	/**
+	 * Get last logged in time of given user id.
+	 *
+	 * @param integer $user_id
+	 * @return mixed Last login time. False for an invalid $user_id (non-numeric, zero, or negative value). An empty string if a valid but non-existing user ID is passed.
+	 */
+	public function get_wp_user_aiowps_last_login_time($user_id) {
+		$last_login = apply_filters('aios_get_last_login_time', get_user_meta($user_id, 'aiowps_last_login_time', true), $user_id);
+		return $last_login;
+	}
+
+	/**
+	 * Updates the last login time in user meta, the login activity table.
+	 *
+	 * @global wpdb $wpdb
+	 * @global AIO_WP_Security $aio_wp_security
+	 *
+	 * @param string  $user_login
+	 * @param WP_User $user
+	 *
+	 * @return void
+	 */
+	private static function update_login_activity($user_login, $user) {
+		AIOWPSecurity_Audit_Events::event_successful_login($user_login);
+		$login_date_time = current_time('mysql', true);
+
+		update_user_meta($user->ID, 'aiowps_last_login_time', $login_date_time); //store last login time in meta table
+	}
+	
+	/**
+	 * Remove the last login time for all users from meta table on deactivation.
+	 *
+	 * @return void
+	 */
+	public static function remove_login_activity() {
+		delete_metadata('user', '0', 'aiowps_last_login_time', '', true); //remove from meta table for all users last login time
+	}
+
+	public static function wp_login_action_handler($user_login, $user = '') {
+		global $aio_wp_security;
+
+		if ('' == $user) {
+			//Try and get user object
+			$user = get_user_by('login', $user_login); //This should return WP_User obj
+			if (!$user) {
+				$aio_wp_security->debug_logger->log_debug("AIOWPSecurity_User_Login::wp_login_action_handler: Unable to get WP_User object for login ".$user_login, 4);
+				return;
+			}
+		}
+
+		if (is_super_admin($user->ID)) {
+			$logging_into_correct_site = true;
+		} else {
+			$user_sites = get_blogs_of_user($user->ID);
+
+			$current_site_id = get_current_blog_id();
+
+			$logging_into_correct_site = false;
+
+			foreach ($user_sites as $site) {
+				if ($site->userblog_id == $current_site_id) {
+					$logging_into_correct_site = true;
+					break;
+				}
+			}
+		}
+
+		if ($logging_into_correct_site) {
+			self::update_login_activity($user_login, $user);
+		} else {
+			$user_primary_site = get_active_blog_for_user($user->ID);
+			switch_to_blog($user_primary_site->blog_id);
+			self::update_login_activity($user_login, $user);
+
+			restore_current_blog();
+		}
+	}
+
+	/**
+	 * Handles logout events and modifies the login activity record for the current user.
+	 *
+	 * @param int     $user_id      - ID of user logging out
+	 * @param boolean $force_logout - if user is force logged out
+	 *
+	 * @return void
+	 */
+	public function wp_logout_action_handler($user_id, $force_logout = false) {
+		global $aio_wp_security;
+		$user = get_userdata($user_id);
+
+		if (false === $user) {
+			$aio_wp_security->debug_logger->log_debug("AIOWPSecurity_User_Login::wp_logout_action_handler: Unable to get WP_User object", 4);
+			return;
+		}
+
+		if (empty(get_user_meta($user_id, 'session_tokens', true))) {
+			$this->delete_logged_in_user($user->ID);
+		}
+
+		if (is_super_admin($user->ID)) {
+			$logging_out_of_correct_site = true;
+		} else {
+			$user_sites = get_blogs_of_user($user->ID);
+
+			$current_site_id = get_current_blog_id();
+
+			$logging_out_of_correct_site = false;
+
+			foreach ($user_sites as $site) {
+				if ($site->userblog_id == $current_site_id) {
+					$logging_out_of_correct_site = true;
+					break;
+				}
+			}
+		}
+
+		if ($logging_out_of_correct_site) {
+			AIOWPSecurity_Audit_Events::event_successful_logout($user->user_login, $force_logout);
+		} else {
+			$user_primary_site = get_active_blog_for_user($user->ID);
+			switch_to_blog($user_primary_site->blog_id);
+			AIOWPSecurity_Audit_Events::event_successful_logout($user->user_login, $force_logout);
+
+			restore_current_blog();
+		}
+	}
+
+	/**
+	 * The handler for the WP "login_message" filter
+	 * Adds custom messages to the other messages that appear above the login form.
+	 *
+	 * NOTE: This method is automatically called by WordPress for displaying
+	 * text above the login form.
+	 *
+	 * @param string $message the output from earlier login_message filters
+	 * @return string
+	 */
+	public function aiowps_login_message($message = '') {
+		global $aio_wp_security;
+		$msg = '';
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- No nonce.
+		if (isset($_GET[$this->key_login_msg]) && !empty($_GET[$this->key_login_msg])) {
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- No nonce.
+			$logout_msg = wp_strip_all_tags(sanitize_title(wp_unslash($_GET[$this->key_login_msg])));
+		}
+		if (!empty($logout_msg)) {
+			switch ($logout_msg) {
+				case 'session_expired':
+					/* translators: %s: Minute count */
+					$msg = sprintf(__('Your session has expired because it has been over %d minutes since your last login.', 'all-in-one-wp-security-and-firewall'), $aio_wp_security->configs->get_value('aiowps_logout_time_period'));
+					$msg .= ' ' . __('Log back in to continue.', 'all-in-one-wp-security-and-firewall');
+					break;
+				case 'admin_user_changed':
+					$msg = __('You were logged out because you just changed the "admin" username.', 'all-in-one-wp-security-and-firewall');
+					$msg .= ' ' . __('Log back in to continue.', 'all-in-one-wp-security-and-firewall');
+					break;
+				default:
+			}
+		}
+		if (!empty($msg)) {
+			$message .= '<p class="login message">'. esc_html($msg) . '</p>';
+		}
+		return $message;
+	}
+	/**
+	 * This function will generate an unlock request form to be inserted inside
+	 * error message when user gets locked out.
+	 *
+	 * @return string
+	 */
+	public function get_unlock_request_form() {
+		global $aio_wp_security;
+		$unlock_request_form = '';
+		//Let's encode some hidden data and make a form
+		$unlock_secret_string = $aio_wp_security->configs->get_value('aiowps_unlock_request_secret_key');
+		$current_time = time();
+		$enc_result = base64_encode($current_time.$unlock_secret_string);
+		$unlock_request_form .= '<form method="post" action="">'.wp_nonce_field('aios-unlock-nonce', '_wpnonce', true, false).'<div style="padding-bottom:10px;"><input type="hidden" name="aiowps-unlock-string-info" id="aiowps-unlock-string-info" value="'.$enc_result.'" />';
+		$unlock_request_form .= '<input type="hidden" name="aiowps-unlock-temp-string" id="aiowps-unlock-temp-string" value="'.$current_time.'" />';
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- No nonce.
+		if (isset($_POST['woocommerce-login-nonce'])) {
+			$unlock_request_form .= '<input type="hidden" name="aiowps-woo-login" id="aiowps-woo-login" value="1" />';
+		}
+		$unlock_request_form .= '<button type="submit" name="aiowps_unlock_request" id="aiowps_unlock_request" class="button">'.__('Request unlock', 'all-in-one-wp-security-and-firewall').'</button></div></form>';
+		return $unlock_request_form;
+	}
+
+	/**
+	 * Returns all logged in users for specific subsite of multisite installation.
+	 *
+	 * @param bool $sitewide - checks if logged in users should be fetched sitewide
+	 *
+	 * @return array
+	 */
+	public static function get_logged_in_users($sitewide = true) {
+		global $wpdb;
+
+		$logged_in_users_table = AIOWPSEC_TBL_LOGGED_IN_USERS;
+		if ($sitewide) {
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery -- PCP warning. Ignore.
+			$users_online = $wpdb->get_results("SELECT * FROM `{$logged_in_users_table}`", 'ARRAY_A');
+		} else {
+			$current_blog_id = get_current_blog_id();
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery -- PCP warning. Ignore.
+			$users_online = $wpdb->get_results($wpdb->prepare("SELECT * FROM `{$logged_in_users_table}` WHERE site_id = %d", $current_blog_id), 'ARRAY_A');
+		}
+
+		if (empty($users_online)) return array();
+
+		return $users_online;
+	}
+
+	/**
+	 * Send email notification to an user that has flag is_lockout_email_sent is 0.
+	 *
+	 * @return Void
+	 */
+	public function send_login_lockout_emails() {
+		global $wpdb, $aio_wp_security;
+		// if user enabled notification email then only have to send
+		$email_notification_enabled = $aio_wp_security->configs->get_value('aiowps_enable_email_notify');
+		if (0 == $email_notification_enabled) {
+			return;
+		}
+		// get recent lockout records on top to notify
+		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- PCP error. Direct query required.
+		$sql = $wpdb->prepare('SELECT id, user_login, failed_login_ip, backtrace_log, ip_lookup_result FROM ' .AIOWPSEC_TBL_LOGIN_LOCKOUT. ' WHERE is_lockout_email_sent = %d ORDER BY id DESC', 0);
+		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery -- PCP error. Prepared above.
+		$result = $wpdb->get_results($sql);
+		if (empty($result)) {
+			return;
+		}
+		$login_lockout_ids_send_emails = array();
+		$lockout_ips_backtrace_log = array();
+		$lockout_ips_list = array();
+		$backtrace_filepath = '';
+		foreach ($result as $row) {
+			$ip_range = AIOWPSecurity_Utility_IP::get_sanitized_ip_range($row->failed_login_ip);
+			$lockout_ips_list[] = array('username' => $row->user_login, 'ip' => $row->failed_login_ip, 'ip_range' => $ip_range, 'ip_lookup_result' => $row->ip_lookup_result);
+			$login_lockout_ids_send_emails[] = $row->id;
+			if ('1' == $aio_wp_security->configs->get_value('aiowps_enable_php_backtrace_in_email') && '' != $row->backtrace_log) {
+				$lockout_ips_backtrace_log[] = array('backtrace_log' => $row->backtrace_log);
+			}
+		}
+		
+		if (0 != count($lockout_ips_backtrace_log)) {
+			$backtrace_filepath = AIOWPSecurity_Utility::login_lockdown_email_backtrace_log_file($lockout_ips_backtrace_log);
+		}
+		
+		$this->send_ip_lock_notification_email($lockout_ips_list, $backtrace_filepath);
+		
+		if ('' != $backtrace_filepath) {
+			wp_delete_file($backtrace_filepath);
+		}
+		
+		if (!empty($login_lockout_ids_send_emails)) {
+			$aio_wp_security->debug_logger->log_debug(sprintf('The IP lock notification emails of login lockout ids [%s] are sent.', implode(', ', $login_lockout_ids_send_emails)), 4);
+			// update all email to as sent.
+			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- PCP error. Direct query required. Table name cannot be prepared pre WP 6.2.
+			$sql = $wpdb->prepare('UPDATE '.AIOWPSEC_TBL_LOGIN_LOCKOUT.' SET is_lockout_email_sent = %d WHERE is_lockout_email_sent = %d', 1, 0);
+			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery -- PCP error. Prepared above.
+			$update_result = $wpdb->query($sql);
+			if (false === $update_result) {
+				$error_msg = empty($wpdb->last_error) ? 'Could not receive the reason for the failure' : $wpdb->last_error;
+				$aio_wp_security->debug_logger->log_debug_cron("Lockout email flag is not updated in database due to error: {$error_msg}", 4);
+			}
+		}
+	}
+
+	/**
+	 * Stores logged-in user in the logged_in_user table
+	 *
+	 * @param int $user_id    - id of user logging in
+	 * @param int $expiration - expiration timestamp of cookie
+	 *
+	 * @return void
+	 */
+	public function store_logged_in_user($user_id, $expiration) {
+		global $wpdb, $aio_wp_security;
+
+		$logged_in_users_table = AIOWPSEC_TBL_LOGGED_IN_USERS;
+		$ip_address = AIOWPSecurity_Utility_IP::get_user_ip_address();
+		$userdata = get_userdata($user_id);
+		$username = $userdata->user_login;
+		$login_time = time();
+
+		// Check if a record with the given user_id already exists
+		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery -- PCP error. Direct query required. Table name cannot be prepared pre WP 6.2.
+		$existing_record = $wpdb->get_row($wpdb->prepare("SELECT * FROM " . $logged_in_users_table . " WHERE user_id = %d", $user_id));
+
+		if ($existing_record) {
+			// Update the existing record
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- PCP warning. Ignore.
+			$result = $wpdb->update(
+				$logged_in_users_table,
+				array(
+					'ip_address' => $ip_address,
+					'site_id' => get_current_blog_id(),
+					'username' => $username,
+					'expires' => $expiration
+				),
+				array('user_id' => $user_id)
+			);
+		} else {
+			// Create a new record
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- PCP warning. Ignore.
+			$result = $wpdb->insert(
+				$logged_in_users_table,
+				array(
+					'user_id' => $user_id,
+					'ip_address' => $ip_address,
+					'expires' => $expiration,
+					'site_id' => get_current_blog_id(),
+					'username' => $username,
+					'created' => $login_time
+				)
+			);
+		}
+
+		if (false === $result) {
+			$generic_error_message = $existing_record ? "Error updating record in " . $logged_in_users_table : "Error inserting record into ".$logged_in_users_table;
+			$error_message = empty($wpdb->last_error) ? $generic_error_message : $wpdb->last_error;
+			$aio_wp_security->debug_logger->log_debug($error_message, 4);
+		}
+	}
+
+	/**
+	 * Handles the data coming from the 'set_auth_cookie' hook
+	 *
+	 * @param string $auth_cookie - the generated auth_cookie
+	 * @param int    $expire      - expiration timestamp of cookie if remember is marked
+	 * @param int    $expiration  - expiration timestamp of cookie
+	 * @param int    $user_id     - id of user logging in
+	 *
+	 * @return void
+	 */
+	public function handle_logged_in_user($auth_cookie, $expire, $expiration, $user_id) {
+
+		if (empty($auth_cookie)) return; //check if auth cookie is empty, meaning login was not successful
+		$expiration = $expire > 0 ? $expire : $expiration;
+
+		if (is_multisite() && !is_super_admin($user_id)) {
+			$user_blog = get_active_blog_for_user($user_id);
+			switch_to_blog($user_blog->blog_id); // switch to user blog incase they try to log in from wrong subsite
+
+			$this->store_logged_in_user($user_id, $expiration);
+			restore_current_blog();
+		} else {
+			$this->store_logged_in_user($user_id, $expiration);
+		}
+	}
+
+	/**
+	 * Deletes logged-in user from the logged_in_user table
+	 *
+	 * @param int $user_id
+	 * @return bool
+	 */
+	public function delete_logged_in_user($user_id) {
+		global $wpdb, $aio_wp_security;
+
+		$logged_in_users_table = AIOWPSEC_TBL_LOGGED_IN_USERS;
+
+		if (empty($user_id)) return true;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- PCP warning. Ignore.
+		$result = $wpdb->delete(
+			$logged_in_users_table,
+			array('user_id' => $user_id)
+		);
+
+
+		if (false === $result) {
+			$error_message = empty($wpdb->last_error) ? "Error deleting record from " . $logged_in_users_table : $wpdb->last_error;
+			$aio_wp_security->debug_logger->log_debug($error_message, 4);
+		}
+
+		return $result;
+	}
+
+	/**
+	 * Cron job function for removing data with expired session from the logged-in user table
+	 *
+	 * @return void
+	 */
+	public function delete_expired_logged_in_users() {
+		global $wpdb, $aio_wp_security;
+		$logged_in_users_table = AIOWPSEC_TBL_LOGGED_IN_USERS;
+
+		// Delete data with expired cookie
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- PCP warning. Direct query required,
+		$result = $wpdb->query(
+			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- PCP error. Direct query required. Table name cannot be prepared pre WP 6.2.
+			$wpdb->prepare("DELETE FROM " . $logged_in_users_table . " WHERE expires < %d",	time())
+		);
+
+		if (false === $result) {
+			$error_message = empty($wpdb->last_error) ? "Error deleting records from ".$logged_in_users_table : $wpdb->last_error;
+			$aio_wp_security->debug_logger->log_debug($error_message, 4);
+		}
+	}
+
+	/**
+	 * This function rewrites the password reset message
+	 *
+	 * @param string $message - The password reset email message to be edited
+	 *
+	 * @return string - Email message to be sent for password reset
+	 */
+	public function aiowps_retrieve_password_message($message) {
+		$user_ip = AIOWPSecurity_Utility_IP::get_user_ip_address(); //Get the IP address of user
+		$remote_ipaddr = isset($_SERVER['REMOTE_ADDR']) ? rest_is_ip_address(sanitize_text_field(wp_unslash($_SERVER['REMOTE_ADDR']))) : '';
+		
+		if (empty($remote_ipaddr) || empty($user_ip) || $user_ip === $remote_ipaddr) return $message;
+		
+		// If the Remote IP Address string is found in the message and not the same as AIOWPS IP Address, replace it
+		$message = str_replace($remote_ipaddr, $user_ip, $message);
+
+		return $message;
+	}
 }

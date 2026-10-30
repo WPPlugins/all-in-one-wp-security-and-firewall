@@ -1,100 +1,105 @@
 <?php
-/* 
+/**
  * Logs debug data to a file. Here is an example usage
  * global $aio_wp_security;
  * $aio_wp_security->debug_logger->log_debug("Log messaged goes here");
  */
-class AIOWPSecurity_Logger
-{
-    var $log_folder_path;
-    var $default_log_file = 'wp-security-log.txt';
-    var $default_log_file_cron = 'wp-security-log-cron-job.txt';
-    var $debug_enabled = false;
-    var $debug_status = array('SUCCESS','STATUS','NOTICE','WARNING','FAILURE','CRITICAL');
-    var $section_break_marker = "\n----------------------------------------------------------\n\n";
-    var $log_reset_marker = "-------- Log File Reset --------\n";
-    
-    function __construct()
-    {
-        $this->log_folder_path = AIO_WP_SECURITY_PATH . '/logs';
-        //TODO - check config and if debug is enabled then set the enabled flag to true
-        $this->debug_enabled = true;
-    }
-    
-    function get_debug_timestamp()
-    {
-        return '['.date('m/d/Y g:i A').'] - ';
-    }
-    
-    function get_debug_status($level)
-    {
-        $size = count($this->debug_status);
-        if($level >= $size){
-            return 'UNKNOWN';
-        }
-        else{
-            return $this->debug_status[$level];
-        }
-    }
-    
-    function get_section_break($section_break)
-    {
-        if ($section_break) {
-            return $this->section_break_marker;
-        }
-        return "";
-    }
-    
-    function append_to_file($content,$file_name)
-    {
-        if(empty($file_name))$file_name = $this->default_log_file;
-        $debug_log_file = $this->log_folder_path.'/'.$file_name;
-        $fp=fopen($debug_log_file,'a');
-        fwrite($fp, $content);
-        fclose($fp);
-    }
-    
-    function reset_log_file($file_name='')
-    {
-        if(empty($file_name))$file_name = $this->default_log_file;
-        $debug_log_file = $this->log_folder_path.'/'.$file_name;
-        $content = $this->get_debug_timestamp().$this->log_reset_marker;
-        $fp=fopen($debug_log_file,'w');
-        fwrite($fp, $content);
-        fclose($fp);
-    }
-    
-    function log_debug($message,$level=0,$section_break=false,$file_name='')
-    {
-        if (!$this->debug_enabled) return;
-        $content = $this->get_debug_timestamp();//Timestamp
-        $content .= $this->get_debug_status($level);//Debug status
-        $content .= ' : ';
-        $content .= $message . "\n";
-        $content .= $this->get_section_break($section_break);
-        $this->append_to_file($content, $file_name);
-    }
+if (!defined('ABSPATH')) {
+	exit;//Exit if accessed directly
+}
 
-    function log_debug_cron($message,$level=0,$section_break=false)
-    {
-        if (!$this->debug_enabled) return;
-        $content = $this->get_debug_timestamp();//Timestamp
-        $content .= $this->get_debug_status($level);//Debug status
-        $content .= ' : ';
-        $content .= $message . "\n";
-        $content .= $this->get_section_break($section_break);
-        //$file_name = $this->default_log_file_cron;
-        $this->append_to_file($content, $this->default_log_file_cron);
-    }
-    
-    //TODO - this function need to be completed
-    static function log_debug_st($message,$level=0,$section_break=false,$file_name='')
-    {
-        $content = "\n". $message . "\n";
-        $debug_log_file = 'wp-security-log-static.txt';
-        //$debug_log_file =  AIO_WP_SECURITY_PATH .'/wp-security-log.txt';
-        $fp=fopen($debug_log_file,'a');
-        fwrite($fp, $content);
-        fclose($fp);
-    }
+class AIOWPSecurity_Logger {
+
+	private $debug_enabled = false;
+
+	private $debug_readable_level = array('SUCCESS','STATUS','NOTICE','WARNING','FAILURE','CRITICAL');
+ 
+	public function __construct($debug_enabled) {
+		$this->debug_enabled = $debug_enabled;
+	}
+	
+	/**
+	 * Translates the level code to its readable form
+	 *
+	 * @param  integer $level_code - The level code to translate (e.g: 2)
+	 * @return string         - The level as its readable value (e.g: NOTICE)
+	 */
+	private function get_readable_level_from_code($level_code) {
+		return isset($this->debug_readable_level[$level_code]) ? $this->debug_readable_level[$level_code] : 'UNKNOWN';
+	}
+
+	/**
+	 * Clears the debug logs
+	 *
+	 * @return int|WP_Error     the amount of records deleted or WP_Error if query failed
+	 */
+	public function clear_logs() {
+		global $wpdb;
+
+		$debug_log_tbl = AIOWPSEC_TBL_DEBUG_LOG;
+
+		if (is_super_admin()) {
+			$ret = $wpdb->query("DELETE FROM $debug_log_tbl"); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- We can't use %i because our plugin supports wordpress < 6.2.
+		} else {
+			$ret = $wpdb->query($wpdb->prepare("DELETE FROM $debug_log_tbl WHERE site_id = %d", get_current_blog_id())); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- We can't use %i because our plugin supports wordpress < 6.2.
+		}
+
+		if (false === $ret) {
+			$error_msg = empty($wpdb->last_error) ? __('Unable to get the reason why', 'all-in-one-wp-security-and-firewall') : $wpdb->last_error;
+			$ret = new WP_Error('db_unable_delete', __('Unable to clear the logs', 'all-in-one-wp-security-and-firewall'), $error_msg);
+		}
+
+		// No debug logs found to clear.
+		if (0 === $ret) {
+			$ret = new WP_Error('no_logs_found', __('No debug logs to clear.', 'all-in-one-wp-security-and-firewall'));
+		}
+
+		return $ret;
+	}
+
+	/**
+	 * Logs the debug messages to the database
+	 *
+	 * @param string  $message    - The main debug message
+	 * @param integer $level_code - The level code which indicates the severity of the message
+	 * @param string  $type       - The type of debug message. Separates general debug messages from those generated by the cron, for example.
+	 * @return void
+	 */
+	public function log_debug($message, $level_code = 0, $type = 'debug') {
+
+		if (!$this->debug_enabled) {
+			return;
+		}
+
+		global $wpdb;
+		$debug_tbl_name = AIOWPSEC_TBL_DEBUG_LOG;
+
+		$data = array(
+			'created' => current_time('mysql'),
+			'level' => $this->get_readable_level_from_code($level_code),
+			'network_id' => get_current_network_id(),
+			'site_id' => get_current_blog_id(),
+			'message' => $message,
+			'type' => $type,
+		);
+
+		$ret = $wpdb->query($wpdb->prepare("INSERT INTO ".$debug_tbl_name." (created, logtime, level, network_id, site_id, message,  type) VALUES (%s, UNIX_TIMESTAMP(), %s, %d, %d, %s, %s)", $data['created'], $data['level'], $data['network_id'], $data['site_id'], $data['message'], $data['type'])); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared -- We can't use %i because our plugin supports wordpress < 6.2.
+		if (false === $ret) {
+			$error_msg = empty($wpdb->last_error) ? 'Could not write to the debug log' : $wpdb->last_error;
+			error_log("All In One WP Security : {$error_msg}"); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- We can't replace error_log with our debug logger here because the debug logger has failed.
+		}
+	}
+ 
+	/**
+	 * Logs the debug messages that relate to the cron
+	 *
+	 * @param string  $message    - The main debug message
+	 * @param integer $level_code - The level code which indicates the severity of the message
+	 * @return void
+	 */
+	public function log_debug_cron($message, $level_code = 0) {
+		$this->log_debug($message, $level_code, 'cron_debug');
+	}
+
+
 }

@@ -1,71 +1,47 @@
 <?php
+if (!defined('ABSPATH')) {
+	exit; // Exit if accessed directly.
+}
 
-class AIOWPSecurity_Deactivation
-{
-    static function run_deactivation_tasks()
-    {	
-        global $wpdb;
-        if (function_exists('is_multisite') && is_multisite()) 
-        {
-            // check if it is a network activation - if so, run the activation function for each blog id
-            if (isset($_GET['networkwide']) && ($_GET['networkwide'] == 1)) 
-            {
-                $old_blog = $wpdb->blogid;
-                // Get all blog ids
-                $blogids = $wpdb->get_col("SELECT blog_id FROM $wpdb->blogs");
-                foreach ($blogids as $blog_id) {
-                    switch_to_blog($blog_id);
-                }
-                switch_to_blog($old_blog);
-                return;
-            }
-        }
+require_once(AIO_WP_SECURITY_PATH.'/classes/wp-security-base-tasks.php');
 
-        //Let's backup .htaccess contents when AIOWPS was active
-        $ht_file = ABSPATH . '.htaccess';
-        $key_desc_ht_backup = 'aiowps_htaccess_backup'; //This will be the key to decribe the entry we are inserting into the global_meta table
-        AIOWPSecurity_Utility_File::backup_file_contents_to_db($ht_file, $key_desc_ht_backup); //Store the original htaccess contents in our global_meta table (ie, before AIOWPS was active) 
+class AIOWPSecurity_Deactivation_Tasks extends AIOWPSecurity_Base_Tasks {
 
-        //Let's backup wp_config.php contents
-        $wp_config_file = ABSPATH . 'wp-config.php';
-        $key_desc_wp_config_backup = 'aiowps_wp_config_php_backup'; //This will be the key to decribe the entry we are inserting into the global_meta table
-        AIOWPSecurity_Utility_File::backup_file_contents_to_db($wp_config_file, $key_desc_wp_config_backup); //Store the original htaccess contents in our global_meta table (ie, before AIOWPS was active)
-        
-        //Restore original contents of .htaccess file upon deactivation
-        $htaccess_file_contents = AIOWPSecurity_Deactivation::get_original_file_contents('original_htaccess_backup');
-        if ($htaccess_file_contents)
-        {
-            if (file_put_contents($ht_file, $htaccess_file_contents) === false)
-            {
-                //File write failed
-                $aio_wp_security->debug_logger->log_debug("AIOWPSecurity_Deactivation::run_deactivation_tasks() - Failed to write to .htaccess file",4);
-            }
-        }
-        
-        //Restore original contents of wp-config.php file upon deactivation
-        $wp_config_file_contents = AIOWPSecurity_Deactivation::get_original_file_contents('original_wp_config_php_backup');
-        if ($wp_config_file_contents)
-        {
-            if (file_put_contents($wp_config_file, $wp_config_file_contents) === false)
-            {
-                //File write failed
-                $aio_wp_security->debug_logger->log_debug("AIOWPSecurity_Deactivation::run_deactivation_tasks() - Failed to write to wp-config.php file",4);
-            }
-        }
-    }
-    
-    static function get_original_file_contents($key_description)
-    {
-        global $wpdb;
-        $aiowps_global_meta_tbl_name = AIOWPSEC_TBL_GLOBAL_META_DATA;
-        $resultset = $wpdb->get_row("SELECT * FROM $aiowps_global_meta_tbl_name WHERE meta_key1 = '$key_description'", OBJECT);
-        if($resultset){
-            $file_contents = maybe_unserialize($resultset->meta_value2);
-            return $file_contents;
-        }
-        else
-        {
-            return false;
-        }
-    }
+	/**
+	 * Run deactivation task for a single site.
+	 *
+	 * This method overrides {@see AIOWPSecurity_Base_Tasks::run_for_a_site()}.
+	 * It ensures .htaccess rules, firewall, and user login activity
+	 * are properly cleaned up during deactivation.
+	 *
+	 * @return void
+	 */
+	protected static function run_for_a_site() {
+		global $aio_wp_security;
+
+		$aio_wp_security->configs->load_config();
+
+		if (is_main_site()) {
+			// Remove all firewall and other .htaccess rules and remove all settings from .htaccess file that were added by this plugin.
+			AIOWPSecurity_Utility_Htaccess::delete_from_htaccess();
+
+			// Remove user meta info so next activation if force logout on it do not logs user out
+			AIOWPSecurity_User_Login::remove_login_activity();
+
+			// Deactivate PHP-based firewall.
+			AIOWPSecurity_Utility_Firewall::remove_firewall();
+		}
+
+		self::clear_cron_events();
+	}
+
+	/**
+	 * Helper function which clears aiowps cron events
+	 */
+	private static function clear_cron_events() {
+		wp_clear_scheduled_hook('aios_hourly_cron_event');
+		wp_clear_scheduled_hook('aios_daily_cron_event');
+		wp_clear_scheduled_hook('aios_15_minutes_cron_event');
+	}
+
 }
